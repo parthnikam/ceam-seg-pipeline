@@ -29,6 +29,11 @@ def load_point_cloud(path=DEFAULT_INPUT) -> o3d.geometry.PointCloud:
     return pcd
 
 
+def output_stem(input_path, method: str) -> str:
+    """Build the output filename stem from the input filename and method."""
+    return f"{Path(input_path).stem.lower()}_{method}"
+
+
 def save_checkpoint(geometry, name: str, directory=CHECKPOINT_DIR) -> Path:
     """Save a point cloud (.pcd) or mesh (.ply) checkpoint; returns its path."""
     ext = ".pcd" if isinstance(geometry, o3d.geometry.PointCloud) else ".ply"

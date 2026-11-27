@@ -16,12 +16,13 @@ OBJ/PLY files.
 Chunks overlap by --overlap meters and each reconstructed chunk mesh is
 trimmed back to its core box before merging, so there are no seams.
 
-Checkpoints (intermediate .pcd/.ply) go to seg2pointcloud/checkpoints, final
-meshes to seg2pointcloud/outputs.
+Checkpoints (intermediate .pcd/.ply) go to seg2pointcloud/checkpoints. Final
+meshes go to a method-specific subfolder of seg2pointcloud/outputs by default.
 
 Usage:
     python seg2pointcloud/reconstruct_mesh.py
     python seg2pointcloud/reconstruct_mesh.py --method ball --chunk-size 30
+    python seg2pointcloud/reconstruct_mesh.py --output path/to/meshes
     python seg2pointcloud/reconstruct_mesh.py --resume --visualize
 """
 
@@ -38,9 +39,11 @@ from mesh_pipeline.export import export_individual_meshes, export_mesh
 from mesh_pipeline.io_utils import (
     CHECKPOINT_DIR,
     DEFAULT_INPUT,
+    OUTPUT_DIR,
     checkpoint_exists,
     load_checkpoint,
     load_point_cloud,
+    output_stem,
     save_checkpoint,
 )
 from mesh_pipeline.normals import estimate_normals
@@ -52,6 +55,12 @@ from mesh_pipeline.simplify import simplify_mesh
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Point cloud to mesh pipeline.")
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=OUTPUT_DIR,
+        help="Parent directory for exported meshes (default: seg2pointcloud/outputs).",
+    )
     parser.add_argument("--method", choices=("poisson", "ball"), default="poisson")
     parser.add_argument("--depth", type=int, default=9, help="Poisson octree depth.")
     parser.add_argument(
@@ -172,11 +181,12 @@ def run(args: argparse.Namespace) -> o3d.geometry.TriangleMesh:
 
     # Stage 8: export full mesh and individual components
     print("[8/8] Exporting meshes")
-    stem = Path(args.input).stem.lower()
-    paths = export_mesh(mesh, f"{stem}_mesh")
+    stem = output_stem(args.input, args.method)
+    output_dir = args.output / stem
+    paths = export_mesh(mesh, stem, out_dir=output_dir)
     parts = split_components(mesh)
     print(f"  {len(parts)} components")
-    paths += export_individual_meshes(parts, stem=f"{stem}_part")
+    paths += export_individual_meshes(parts, stem=f"{stem}_part", out_dir=output_dir)
     for path in paths:
         print(f"  output: {path}")
 
