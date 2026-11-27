@@ -41,7 +41,7 @@ points3D.bin
 /dense/
 *.photometric.bin
 *.geometric.bin
-
+outputs/
 
 # --- other files ---
 *.env
@@ -53,4 +53,5 @@ points3D.bin
 *.csv
 
 public/models/
+
 

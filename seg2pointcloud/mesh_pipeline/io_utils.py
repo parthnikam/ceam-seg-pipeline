@@ -29,10 +29,10 @@ def load_point_cloud(path=DEFAULT_INPUT) -> o3d.geometry.PointCloud:
     return pcd
 
 
-def save_checkpoint(geometry, name: str) -> Path:
+def save_checkpoint(geometry, name: str, directory=CHECKPOINT_DIR) -> Path:
     """Save a point cloud (.pcd) or mesh (.ply) checkpoint; returns its path."""
     ext = ".pcd" if isinstance(geometry, o3d.geometry.PointCloud) else ".ply"
-    path = CHECKPOINT_DIR / f"{name}{ext}"
+    path = Path(directory) / f"{name}{ext}"
     path.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(geometry, o3d.geometry.PointCloud):
         o3d.io.write_point_cloud(str(path), geometry)
@@ -42,18 +42,20 @@ def save_checkpoint(geometry, name: str) -> Path:
     return path
 
 
-def load_checkpoint(name: str):
+def load_checkpoint(name: str, directory=CHECKPOINT_DIR):
     """Load a previously saved checkpoint (.pcd or .ply)."""
+    directory = Path(directory)
     for ext in (".pcd", ".ply"):
-        path = CHECKPOINT_DIR / f"{name}{ext}"
+        path = directory / f"{name}{ext}"
         if path.exists():
             if ext == ".pcd":
                 return o3d.io.read_point_cloud(str(path))
             return o3d.io.read_triangle_mesh(str(path))
-    raise FileNotFoundError(f"No checkpoint '{name}' in {CHECKPOINT_DIR}")
+    raise FileNotFoundError(f"No checkpoint '{name}' in {directory}")
 
 
-def checkpoint_exists(name: str) -> bool:
+def checkpoint_exists(name: str, directory=CHECKPOINT_DIR) -> bool:
+    directory = Path(directory)
     return any(
-        (CHECKPOINT_DIR / f"{name}{ext}").exists() for ext in (".pcd", ".ply")
+        (directory / f"{name}{ext}").exists() for ext in (".pcd", ".ply")
     )
