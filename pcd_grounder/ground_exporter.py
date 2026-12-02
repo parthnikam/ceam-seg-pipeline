@@ -6,17 +6,19 @@ import math
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from plyfile import PlyData, PlyElement
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
+from scipy.ndimage import binary_closing
+from scipy import ndimage
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument('input', type=Path, help='Input PLY point cloud (never modified)')
-    p.add_argument('--output-dir', type=Path, default=Path('.'), help='Directory for new exports')
+    p.add_argument('--output-dir', type=Path, default=Path('./pcd_grounder/outputs'), help='Directory for new exports')
     p.add_argument('--up-axis', choices=('x', 'y', 'z'), default='z', help='Positive vertical coordinate')
     p.add_argument('--ground-distance', type=float, default=0.18, help='Maximum vertical distance from local ground plane, in input units')
     p.add_argument('--ground-max-slope', type=float, default=math.degrees(math.atan(.35)), help='Maximum ground plane slope in degrees')
@@ -26,11 +28,22 @@ def parser():
     p.add_argument('--drive-max-slope', type=float, default=10.0, help='Maximum candidate local slope in degrees')
     p.add_argument('--drive-max-roughness', type=float, default=0.08, help='Maximum standard deviation of plane residual in a cell, input units')
     p.add_argument('--drive-min-points', type=int, default=3, help='Minimum ground points per candidate cell')
-    p.add_argument('--obstacle-clearance', type=float, default=0.75, help='Horizontal obstacle clearance in input units; 0 disables clearance')
+    p.add_argument('--drive-max-height-jump', type=float, default=0.10, help='Maximum slope-adjusted height jump between adjacent populated cells, in input units; 0 disables')
+    p.add_argument('--obstacle-clearance', type=float, default=0.75, help='Horizontal center-to-center obstacle-cell clearance in input units; 0 disables clearance (not a vehicle safety margin)')
     p.add_argument('--obstacle-min-height', type=float, default=0.25, help='Minimum obstacle height above nearby ground in input units')
     p.add_argument('--obstacle-max-height', type=float, default=2.0, help='Maximum obstacle height above nearby ground in input units')
     p.add_argument('--obstacle-min-points', type=int, default=3, help='Minimum non-ground points in an obstacle cell')
     p.add_argument('--png-resolution', type=int, default=2048, help='Pixels on the PNG longest side; aspect ratio is preserved')
+    p.add_argument('--topdown-min-cluster', type=int, default=6, help='Minimum top-down cells per connected drivable region; smaller blobs are removed as outliers')
+    p.add_argument('--topdown-close-cells', type=int, default=2, help='Top-down closing radius in cells; bridges nearby green regions and fills black stripes between them')
+    p.add_argument('--preview-fill-radius', type=float, default=0, help='Optional gap closing radius in input units for a SEPARATE cosmetic preview only; never changes candidates')
+    p.add_argument('--height-preview', action='store_true', help='Export a separate two-sided estimated-height visualization; inferred points are NOT drivable or collision geometry')
+    p.add_argument('--height-preview-max-gap', type=float, default=2.0, help='Maximum missing-ground gap width for height-preview in input units')
+    p.add_argument('--height-preview-max-jump', type=float, default=0.10, help='Maximum side-to-side and local support height difference for height-preview in input units')
+    p.add_argument('--height-preview-max-slope', type=float, default=10.0, help='Maximum support and bridge slope for height-preview in degrees')
+    p.add_argument('--height-preview-min-points', type=int, default=3, help='Minimum observed ground points in each preview support cell')
+    p.add_argument('--height-preview-max-spread', type=float, default=0.08, help='Maximum ground height interquartile range in each preview support cell, input units')
+    p.add_argument('--ego-mask-config', type=Path, default=None, help='Opt-in measured sensor-frame ego box for UNFUSED per-return PLY with sensor coordinates, per-point world poses and provenance fields; never for a fused XYZ map')
     p.add_argument('--seed', type=int, default=42, help='RANSAC random seed')
     return p
 
@@ -41,10 +54,76 @@ def validate(a):
             raise ValueError(f'--{name.replace("_", "-")} must be positive')
     if not 0 <= a.drive_max_slope <= a.ground_max_slope < 89:
         raise ValueError('Require 0 <= drive-max-slope <= ground-max-slope < 89 degrees')
+    if a.drive_max_height_jump < 0 or a.preview_fill_radius < 0 or a.preview_fill_radius > 20 * a.drive_cell_size:
+        raise ValueError('Height jump and preview radius must be nonnegative; preview radius must be at most 20 cells')
+    if a.topdown_min_cluster < 1 or a.topdown_close_cells < 0:
+        raise ValueError('Require topdown-min-cluster >= 1 and topdown-close-cells >= 0')
+    if a.height_preview and (not all(np.isfinite(x) for x in (a.height_preview_max_gap, a.height_preview_max_jump, a.height_preview_max_slope, a.height_preview_max_spread))
+            or not 0 < a.height_preview_max_gap <= 20 * a.drive_cell_size
+            or a.height_preview_max_jump <= 0 or a.height_preview_max_spread <= 0
+            or not 0 <= a.height_preview_max_slope < 89 or a.height_preview_min_points < 1):
+        raise ValueError('Invalid height-preview gap, jump, spread, slope or support; gap must be at most 20 cells')
     if a.obstacle_clearance < 0 or not 0 <= a.obstacle_min_height < a.obstacle_max_height:
         raise ValueError('Invalid obstacle clearance or height range')
     if min(a.drive_min_points, a.obstacle_min_points) < 1 or not 2 <= a.png_resolution <= 16384:
         raise ValueError('Point minimums must be >= 1 and PNG resolution must be between 2 and 16384')
+
+
+def ego_return_mask(v, config_path):
+    """Mask self returns only with explicit per-return provenance and measured bounds.
+
+    PLY world xyz and sensor xyz must agree with each return's world-from-sensor
+    pose. Config measurements and provenance are user attestations, not facts
+    this check can independently establish. Fused/voxelized XYZ is not eligible.
+    """
+    config = json.loads(config_path.read_text(encoding='utf-8'))
+    if not isinstance(config, dict):
+        raise ValueError('Ego config must be a JSON object')
+    if config.get('per_return_unfused') is not True or config.get('bounds_measured') is not True:
+        raise ValueError('Ego filtering requires per_return_unfused=true and bounds_measured=true attestations')
+    if not all(isinstance(config.get(k), str) and config[k].strip() for k in ('sensor_frame', 'world_frame')):
+        raise ValueError('Ego config must name sensor_frame and world_frame')
+    required = ('sensor_x', 'sensor_y', 'sensor_z', 'pose_x', 'pose_y', 'pose_z',
+                'pose_qx', 'pose_qy', 'pose_qz', 'pose_qw', 'scan_id', 'timestamp')
+    missing = [k for k in required if k not in v.dtype.names]
+    if missing:
+        raise ValueError('Ego filtering requires per-return provenance fields: ' + ', '.join(missing))
+    try:
+        lo = np.asarray(config['sensor_bounds_min'], dtype=np.float64)
+        hi = np.asarray(config['sensor_bounds_max'], dtype=np.float64)
+        tol = float(config['max_transform_error'])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError('Ego config needs measured sensor_bounds_min/max and max_transform_error') from exc
+    if lo.shape != (3,) or hi.shape != (3,) or not np.isfinite(lo).all() or not np.isfinite(hi).all() or np.any(lo >= hi):
+        raise ValueError('Ego sensor bounds must be finite 3D min/max vectors with min < max')
+    if not np.isfinite(tol) or not 0 < tol <= 0.05:
+        raise ValueError('max_transform_error must be positive and at most 0.05 input units')
+    mask = np.zeros(len(v), dtype=bool)
+    max_error = 0.0
+    for start in range(0, len(v), 250000):
+        stop = min(start + 250000, len(v)); part = v[start:stop]
+        sensor = np.column_stack([part[k] for k in required[:3]]).astype(np.float64)
+        translation = np.column_stack([part[k] for k in required[3:6]]).astype(np.float64)
+        q = np.column_stack([part[k] for k in required[6:10]]).astype(np.float64)
+        provenance = np.column_stack([part['scan_id'], part['timestamp']]).astype(np.float64)
+        world = np.column_stack([part[k] for k in ('x', 'y', 'z')]).astype(np.float64)
+        if not all(np.isfinite(x).all() for x in (sensor, translation, q, provenance, world)):
+            raise ValueError('Ego filtering requires finite per-return coordinates, poses and provenance')
+        if np.any(provenance[:, 0] < 0) or np.any(provenance[:, 0] != np.floor(provenance[:, 0])) or np.any(provenance[:, 1] <= 0):
+            raise ValueError('Ego filtering requires nonnegative integer scan_id and positive timestamp')
+        norms = np.linalg.norm(q, axis=1)
+        if np.any(np.abs(norms - 1) > 1e-3):
+            raise ValueError('Ego filtering requires unit world-from-sensor pose quaternions')
+        q = q / norms[:, None]; uv = np.cross(q[:, :3], sensor)
+        reconstructed = sensor + 2 * (q[:, 3:4] * uv + np.cross(q[:, :3], uv)) + translation
+        errors = np.linalg.norm(reconstructed - world, axis=1)
+        max_error = max(max_error, float(errors.max(initial=0)))
+        if np.any(errors > tol):
+            raise ValueError('Sensor coordinates and per-return poses do not reproduce PLY world xyz within tolerance')
+        mask[start:stop] = np.all((sensor >= lo) & (sensor <= hi), axis=1)
+    return mask, {'enabled': True, 'sensor_frame': config['sensor_frame'], 'world_frame': config['world_frame'],
+                  'removed_returns': int(mask.sum()), 'max_transform_error_observed': max_error,
+                  'provenance_and_bounds': 'user-attested, not independently verified'}
 
 
 def segment(xyz, a):
@@ -142,6 +221,28 @@ def drivable(xyz, ground, model_idx, residual, mods, a):
     valid = (counts >= a.drive_min_points) & (rough <= a.drive_max_roughness) & (max_slope <= a.drive_max_slope)
     centers = (cells + .5) * a.drive_cell_size
     zsum = np.bincount(inverse, weights=xyz[gi, 2]); zmean = zsum / counts
+    # Adjacent supported cells can be separate stair treads even when a large
+    # RANSAC tile fits both. Remove both sides of abrupt slope-adjusted steps.
+    jump_cells = np.zeros(len(cells), dtype=bool)
+    if a.drive_max_height_jump > 0:
+        gradients = np.column_stack([
+            np.bincount(inverse, weights=mods[model_idx[gi], k]) / counts
+            for k in (2, 3)
+        ])
+        lookup = {tuple(c): i for i, c in enumerate(cells)}
+        for axis in (0, 1):
+            pairs = [(i, lookup.get((int(c[0]) + (axis == 0), int(c[1]) + (axis == 1)), -1))
+                     for i, c in enumerate(cells)]
+            pairs = np.asarray(pairs, dtype=np.int64)
+            i, j = pairs[:, 0], pairs[:, 1]
+            supported = (j >= 0) & (counts[i] >= a.drive_min_points)
+            i, j = i[supported], j[supported]
+            supported = counts[j] >= a.drive_min_points
+            i, j = i[supported], j[supported]
+            expected = .5 * (gradients[i, axis] + gradients[j, axis]) * a.drive_cell_size
+            jumps = np.abs(zmean[j] - zmean[i] - expected) > a.drive_max_height_jump
+            jump_cells[i[jumps]] = True; jump_cells[j[jumps]] = True
+        valid &= ~jump_cells
     obstacles = 0
     if a.obstacle_clearance > 0:
         tree = cKDTree(centers); occupied = []
@@ -160,7 +261,8 @@ def drivable(xyz, ground, model_idx, residual, mods, a):
                 dist, _ = cKDTree((oc + .5) * a.drive_cell_size).query(centers, workers=-1)
                 valid &= dist > a.obstacle_clearance
     mask = np.zeros(len(xyz), dtype=bool); mask[gi] = valid[inverse]
-    return mask, {'candidate_cells': int(valid.sum()), 'obstacle_cells': int(obstacles)}
+    return mask, {'candidate_cells': int(valid.sum()), 'obstacle_cells': int(obstacles),
+                  'height_jump_cells': int(jump_cells.sum())}
 
 
 def colored_vertices(v, mask):
@@ -185,12 +287,162 @@ def save_png(xy, resolution, path):
     return {'width': int(dims[0]), 'height': int(dims[1]), 'horizontal_bounds': [lo.tolist(), hi.tolist()], 'units_per_pixel': 1 / scale}
 
 
+def save_topdown_png(xyz, drive, cell, resolution, path, fill_radius=0, min_cluster=1, close_cells=0):
+    if not drive.any(): raise ValueError('No candidate drivable points; adjust thresholds before creating a top-down PNG')
+    lo = xyz[:, :2].min(axis=0); hi = xyz[:, :2].max(axis=0); span = hi - lo
+    longest = float(span.max())
+    if longest == 0: raise ValueError('Points have no horizontal extent')
+    dims_cells = np.maximum(1, np.ceil(span / cell).astype(int) + 1)
+    grid = np.zeros((dims_cells[1], dims_cells[0]), dtype=bool)
+    cs = np.floor((xyz[drive, :2] - lo) / cell).astype(int)
+    grid[cs[:, 1], cs[:, 0]] = True
+    raw_cells = int(grid.sum())
+    st3 = np.ones((3, 3), bool)
+    pad = max(close_cells, 2) + 2
+    big = np.zeros((dims_cells[1] + 2 * pad, dims_cells[0] + 2 * pad), dtype=bool)
+    big[pad:-pad, pad:-pad] = grid
+    # Display-only cleanup; this grid never feeds back into drivability or the PLYs.
+    big = ndimage.binary_opening(big, structure=st3)
+    opened = int(big[pad:-pad, pad:-pad].sum())
+    if close_cells > 0:
+        st = np.ones((2 * close_cells + 1, 2 * close_cells + 1), bool)
+        big = ndimage.binary_closing(big, structure=st)
+    if fill_radius > 0:
+        radius = int(np.ceil(fill_radius / cell))
+        yy, xx = np.ogrid[-radius:radius+1, -radius:radius+1]
+        disk = xx * xx + yy * yy <= (fill_radius / cell) ** 2
+        big = binary_closing(big, structure=disk) | big
+    lab, n = ndimage.label(big, structure=st3)
+    if n:
+        sizes = np.bincount(lab.ravel()); sizes[0] = 0
+        big = np.isin(lab, np.flatnonzero(sizes >= max(1, min_cluster)))
+    grid = big[pad:-pad, pad:-pad]
+    edge = grid & ~ndimage.binary_erosion(grid, structure=st3)
+    im = np.zeros((dims_cells[1], dims_cells[0], 4), dtype=np.uint8)
+    im[grid] = (0, 255, 0, 255)
+    im[edge] = (0, 0, 0, 255)
+    scale = resolution / max(dims_cells)
+    dims = np.maximum(1, np.floor(dims_cells * scale).astype(int))
+    Image.fromarray(im[::-1], 'RGBA').resize((int(dims[0]), int(dims[1])), Image.Resampling.NEAREST).save(path)
+    return {'width': int(dims[0]), 'height': int(dims[1]), 'horizontal_bounds': [lo.tolist(), hi.tolist()], 'cell_size': cell,
+            'raw_cells': raw_cells, 'cleaned_cells': opened, 'green_cells': int(grid.sum()), 'edge_cells': int(edge.sum())}
+
+
+def infer_preview_heights(xyz, ground, cell, max_gap, max_jump, max_slope, min_points, max_spread):
+    """Estimate empty-cell heights for visualization only, never for navigation.
+
+    Each bridge has two measured support cells on each side, bounded width,
+    robust side heights, bounded slope and jumps. Non-ground or even unsupported
+    ground returns in a gap prevent the whole bridge; nothing is identified as ego.
+    """
+    pts = xyz[ground]
+    if not len(pts): return np.empty((0, 3)), {'measured_support_cells': 0, 'inferred_cells': 0}
+    gc = np.floor(pts[:, :2] / cell).astype(np.int64)
+    order = np.lexsort((pts[:, 2], gc[:, 1], gc[:, 0]))
+    cells = gc[order]; z = pts[order, 2]
+    starts = np.r_[0, 1 + np.flatnonzero(np.any(cells[1:] != cells[:-1], axis=1))]
+    counts = np.diff(np.r_[starts, len(pts)])
+    median = .5 * (z[starts + (counts - 1) // 2] + z[starts + counts // 2])
+    spread = z[starts + ((counts - 1) * 3 // 4)] - z[starts + ((counts - 1) // 4)]
+    unique = cells[starts]
+    eligible = (counts >= min_points) & (spread <= max_spread)
+    support = {tuple(c): float(h) for c, h in zip(unique[eligible], median[eligible])}
+    all_ground = {tuple(c) for c in unique}
+    other = np.unique(np.floor(xyz[~ground, :2] / cell).astype(np.int64), axis=0)
+    blocked = {tuple(c) for c in other}
+    proposals = {}; rejected_occupied = 0
+    max_grade = math.tan(math.radians(max_slope))
+    for (x, y), h0 in support.items():
+        for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
+            step = cell * math.hypot(dx, dy)
+            back = (x - dx, y - dy)
+            if back not in support: continue
+            hb = support[back]
+            if abs(h0 - hb) > max_jump or abs(h0 - hb) > max_grade * step: continue
+            max_missing = int(math.floor((max_gap + 1e-12) / step))
+            for gap in range(1, max_missing + 1):
+                pos = (x + dx * gap, y + dy * gap)
+                if pos in all_ground or pos in blocked:
+                    if pos in blocked and pos not in all_ground: rejected_occupied += 1
+                    break
+                end = (x + dx * (gap + 1), y + dy * (gap + 1))
+                if end not in support: continue
+                front = (end[0] + dx, end[1] + dy)
+                if front not in support: continue
+                h1, hf = support[end], support[front]
+                if (abs(hf - h1) > max_jump or abs(hf - h1) > max_grade * step
+                        or abs(h1 - h0) > max_jump or abs(h1 - h0) > max_grade * step * (gap + 1)
+                        or abs((hb + h0) / 2 - (h1 + hf) / 2) > max_jump):
+                    continue
+                for i in range(1, gap + 1):
+                    key = (x + dx * i, y + dy * i)
+                    proposals.setdefault(key, []).append(h0 + (h1 - h0) * i / (gap + 1))
+                break
+    points = []
+    conflicts = 0
+    for (x, y), heights in proposals.items():
+        if max(heights) - min(heights) > max_jump:
+            conflicts += 1; continue
+        points.append(((x + .5) * cell, (y + .5) * cell, float(np.median(heights))))
+    return np.asarray(points, dtype=np.float64).reshape(-1, 3), {
+        'measured_support_cells': int(len(support)), 'inferred_cells': int(len(points)),
+        'conflicting_proposals_rejected': conflicts, 'occupied_gaps_rejected': rejected_occupied,
+        'warning': 'Visualization only; inferred height is not observed ground or drivable space. Non-ground objects are omitted.'}
+
+
+def save_height_preview(xyz, ground, inferred, horiz, up_axis, cell, resolution, png_path, ply_path):
+    """Separate ground + magenta inference visualization, omitting non-ground."""
+    pts = xyz[ground]
+    # Keep this PLY strictly separate from original ground and candidate outputs.
+    v = np.zeros(len(pts) + len(inferred), dtype=[('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
+                  ('red', 'u1'), ('green', 'u1'), ('blue', 'u1'), ('inferred', 'u1')])
+    combined = np.vstack([pts, inferred])
+    for j, name in enumerate((*horiz, up_axis)): v[name] = combined[:, j]
+    v['green'][:len(pts)] = 255
+    v['red'][len(pts):] = 255; v['blue'][len(pts):] = 255; v['inferred'][len(pts):] = 1
+    comments = ['VISUALIZATION ONLY - NOT DRIVABLE OR COLLISION GEOMETRY',
+                'Green=estimated measured ground; magenta=inferred missing-cell height',
+                'Non-ground obstacles omitted; inferred cells are not observations']
+    PlyData([PlyElement.describe(v, 'vertex')], text=False, comments=comments).write(str(ply_path))
+    full_cells = np.floor(xyz[:, :2] / cell).astype(np.int64)
+    lo = full_cells.min(axis=0); hi = full_cells.max(axis=0); dims = hi - lo + 1
+    if int(dims[0]) * int(dims[1]) > 100_000_000:
+        raise ValueError('Height preview grid too large; increase drive-cell-size')
+    grid = np.zeros((int(dims[1]), int(dims[0]), 4), dtype=np.uint8)
+    observed = np.floor(pts[:, :2] / cell).astype(np.int64) - lo
+    grid[observed[:, 1], observed[:, 0]] = (0, 255, 0, 255)
+    if len(inferred):
+        inferred_cells = np.floor(inferred[:, :2] / cell).astype(np.int64) - lo
+        grid[inferred_cells[:, 1], inferred_cells[:, 0]] = (255, 0, 255, 255)
+    scale = resolution / max(dims)
+    size = np.maximum(1, np.floor(dims * scale).astype(int))
+    map_im = Image.fromarray(grid[::-1], 'RGBA').resize((int(size[0]), int(size[1])), Image.Resampling.NEAREST)
+    # The warning and color key travel with the image, rather than only its name.
+    im = Image.new('RGBA', (max(int(size[0]), 650), int(size[1]) + 62), (10, 18, 25, 255))
+    im.paste(map_im, (0, 62), map_im)
+    draw = ImageDraw.Draw(im)
+    try: font = ImageFont.truetype('arial.ttf', 17)
+    except OSError: font = ImageFont.load_default()
+    draw.text((10, 7), 'VISUALIZATION ONLY - NOT DRIVABLE - OBSTACLES OMITTED', fill=(255, 255, 255, 255), font=font)
+    draw.text((10, 34), 'GREEN: estimated measured ground     MAGENTA: inferred, not observed', fill=(255, 255, 255, 255), font=font)
+    im.save(png_path)
+    return {'width': im.width, 'height': im.height, 'map_offset_pixels': [0, 62],
+            'map_grid_origin': (lo * cell).tolist(), 'cell_size': cell}
+
+
 def main():
     a = parser().parse_args(); validate(a)
     if not a.input.is_file(): raise ValueError(f'Input file not found: {a.input}')
     a.output_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = a.output_dir / a.input.stem
+    out_dir.mkdir(parents=True, exist_ok=True)
     base = a.input.stem
-    paths = [a.output_dir / (base + s) for s in ('_ground_all.ply', '_drivable.ply', '_drivable.png', '_report.json')]
+    paths = [out_dir / (base + s) for s in ('_ground_all.ply', '_drivable.ply', '_drivable.png', '_topdown.png', '_report.json')]
+    cosmetic_path = out_dir / (base + '_COSMETIC_NOT_DRIVABLE.png') if a.preview_fill_radius > 0 else None
+    if cosmetic_path is not None: paths.append(cosmetic_path)
+    height_png = out_dir / (base + '_SURFACE_PREVIEW_NOT_DRIVABLE.png') if a.height_preview else None
+    height_ply = out_dir / (base + '_SURFACE_PREVIEW_NOT_DRIVABLE.ply') if a.height_preview else None
+    if a.height_preview: paths.extend([height_png, height_ply])
     if any(p.resolve() == a.input.resolve() for p in paths): raise ValueError('Output path collides with input')
     existing = [str(p) for p in paths if p.exists()]
     if existing: raise FileExistsError('Refusing to overwrite existing exports: ' + ', '.join(existing))
@@ -199,10 +451,30 @@ def main():
     horiz = {'x': ('y', 'z'), 'y': ('x', 'z'), 'z': ('x', 'y')}[a.up_axis]
     xyz = np.column_stack([v[horiz[0]], v[horiz[1]], v[a.up_axis]]).astype(np.float64)
     if not np.isfinite(xyz).all(): raise ValueError('Input coordinates must all be finite')
-    print(f'Read {len(v):,} vertices; running local RANSAC...', flush=True)
-    ground, model_idx, residual, mods = segment(xyz, a)
-    print(f'Ground: {ground.sum():,}; filtering candidate drivability...', flush=True)
-    drive, details = drivable(xyz, ground, model_idx, residual, mods, a)
+    # This is intentionally opt-in: ordinary fused XYZ cannot identify kart returns.
+    # Self returns are excluded before fitting, but their observed cells stay unknown.
+    ego, ego_info = (ego_return_mask(v, a.ego_mask_config) if a.ego_mask_config
+                     else (np.zeros(len(v), dtype=bool), {'enabled': False}))
+    kept = np.flatnonzero(~ego)
+    if not len(kept): raise ValueError('Ego filter removed all points')
+    work_xyz = xyz[kept] if ego.any() else xyz
+    print(f'Read {len(v):,} vertices; self returns excluded: {ego.sum():,}; running local RANSAC...', flush=True)
+    work_ground, model_idx, residual, mods = segment(work_xyz, a)
+    print(f'Ground: {work_ground.sum():,}; filtering candidate drivability with obstacle clearance {a.obstacle_clearance:g}...', flush=True)
+    work_drive, details = drivable(work_xyz, work_ground, model_idx, residual, mods, a)
+    ground = np.zeros(len(v), dtype=bool); ground[kept] = work_ground
+    drive = np.zeros(len(v), dtype=bool); drive[kept] = work_drive
+    if ego.any():
+        # Removing a return must not turn its footprint into observed free space.
+        ego_cells = np.unique(np.floor(xyz[ego, :2] / a.drive_cell_size).astype(np.int64), axis=0)
+        selected = np.flatnonzero(drive)
+        cell_keys = np.ascontiguousarray(np.floor(xyz[selected, :2] / a.drive_cell_size).astype(np.int64)).view('V16').ravel()
+        unknown_keys = np.ascontiguousarray(ego_cells).view('V16').ravel()
+        unknown = np.isin(cell_keys, unknown_keys)
+        drive[selected[unknown]] = False
+        ego_info['unknown_footprint_cells'] = int(len(ego_cells))
+        ego_info['candidate_points_suppressed_in_unknown_cells'] = int(unknown.sum())
+        details['candidate_cells'] = int(len(np.unique(np.floor(xyz[drive, :2] / a.drive_cell_size).astype(np.int64), axis=0)))
     if not drive.any(): raise ValueError('No candidate drivable points; adjust drivability thresholds')
     print(f'Candidate drivable: {drive.sum():,}; writing exports...', flush=True)
     all_v = colored_vertices(v, ground)
@@ -213,8 +485,18 @@ def main():
     dv = all_v[drive]
     PlyData([PlyElement.describe(dv, 'vertex')], text=False, byte_order=cloud.byte_order, comments=['Green=candidate drivable ground; geometric estimate only']).write(str(paths[1]))
     image = save_png(xyz[drive, :2], a.png_resolution, paths[2])
-    info = {'input': str(a.input.resolve()), 'points': len(v), 'ground_points': int(ground.sum()), 'drivable_points': int(drive.sum()), 'local_models': len(mods), 'up_axis': a.up_axis, 'horizontal_axes': list(horiz), 'image': image, **details, 'parameters': {k: str(val) if isinstance(val, Path) else val for k, val in vars(a).items()}}
-    paths[3].write_text(json.dumps(info, indent=2), encoding='utf-8')
+    topdown = save_topdown_png(xyz, drive, a.drive_cell_size, a.png_resolution, paths[3], min_cluster=a.topdown_min_cluster, close_cells=a.topdown_close_cells)
+    cosmetic = (save_topdown_png(xyz, drive, a.drive_cell_size, a.png_resolution, cosmetic_path, a.preview_fill_radius)
+                if cosmetic_path is not None else None)
+    height_preview = None
+    if a.height_preview:
+        inferred, height_preview = infer_preview_heights(xyz, ground, a.drive_cell_size,
+            a.height_preview_max_gap, a.height_preview_max_jump, a.height_preview_max_slope,
+            a.height_preview_min_points, a.height_preview_max_spread)
+        height_preview['image'] = save_height_preview(xyz, ground, inferred, horiz, a.up_axis,
+                                                       a.drive_cell_size, a.png_resolution, height_png, height_ply)
+    info = {'input': str(a.input.resolve()), 'points': len(v), 'ground_points': int(ground.sum()), 'drivable_points': int(drive.sum()), 'local_models': len(mods), 'up_axis': a.up_axis, 'horizontal_axes': list(horiz), 'image': image, 'topdown_image': topdown, 'cosmetic_preview_not_drivable': cosmetic, 'height_preview_not_drivable': height_preview, 'ego_filter': ego_info, **details, 'parameters': {k: str(val) if isinstance(val, Path) else val for k, val in vars(a).items()}}
+    paths[4].write_text(json.dumps(info, indent=2), encoding='utf-8')
     print(json.dumps(info, indent=2), flush=True)
 
 

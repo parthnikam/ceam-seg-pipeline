@@ -1,0 +1,105 @@
+{
+  "input": "C:\\Users\\108pa\\AppData\\Local\\HeyClicky\\Clickys\\jobs\\tuning-ground-exports-7767d91409\\tmp\\synthetic_per_return.ply",
+  "points": 10032,
+  "ground_points": 9984,
+  "drivable_points": 9944,
+  "local_models": 15,
+  "up_axis": "z",
+  "horizontal_axes": [
+    "x",
+    "y"
+  ],
+  "image": {
+    "width": 2048,
+    "height": 2048,
+    "horizontal_bounds": [
+      [
+        0.125,
+        0.125
+      ],
+      [
+        24.875,
+        24.875
+      ]
+    ],
+    "units_per_pixel": 0.01209086468001954
+  },
+  "topdown_image": {
+    "width": 2048,
+    "height": 2048,
+    "horizontal_bounds": [
+      [
+        0.125,
+        0.125
+      ],
+      [
+        24.875,
+        24.875
+      ]
+    ],
+    "cell_size": 0.5,
+    "cosmetic_added_cells": 0
+  },
+  "cosmetic_preview_not_drivable": null,
+  "height_preview_not_drivable": {
+    "measured_support_cells": 2496,
+    "inferred_cells": 0,
+    "conflicting_proposals_rejected": 0,
+    "occupied_gaps_rejected": 7,
+    "warning": "Visualization only; inferred height is not observed ground or drivable space. Non-ground objects are omitted.",
+    "image": {
+      "width": 2048,
+      "height": 2110,
+      "map_offset_pixels": [
+        0,
+        62
+      ],
+      "map_grid_origin": [
+        0.0,
+        0.0
+      ],
+      "cell_size": 0.5
+    }
+  },
+  "ego_filter": {
+    "enabled": true,
+    "sensor_frame": "livox_frame",
+    "world_frame": "odom",
+    "removed_returns": 16,
+    "max_transform_error_observed": 0.0,
+    "provenance_and_bounds": "user-attested, not independently verified",
+    "unknown_footprint_cells": 1,
+    "candidate_points_suppressed_in_unknown_cells": 4
+  },
+  "candidate_cells": 2486,
+  "obstacle_cells": 1,
+  "height_jump_cells": 0,
+  "parameters": {
+    "input": "C:\\Users\\108pa\\AppData\\Local\\HeyClicky\\Clickys\\jobs\\tuning-ground-exports-7767d91409\\tmp\\synthetic_per_return.ply",
+    "output_dir": "pcd_grounder\\height_preview_20261202\\combined_test",
+    "up_axis": "z",
+    "ground_distance": 0.12,
+    "ground_max_slope": 20.0,
+    "cell_size": 1.0,
+    "tile_size": 8.0,
+    "drive_cell_size": 0.5,
+    "drive_max_slope": 10.0,
+    "drive_max_roughness": 0.08,
+    "drive_min_points": 3,
+    "drive_max_height_jump": 0.1,
+    "obstacle_clearance": 0.75,
+    "obstacle_min_height": 0.1,
+    "obstacle_max_height": 2.0,
+    "obstacle_min_points": 3,
+    "png_resolution": 2048,
+    "preview_fill_radius": 0,
+    "height_preview": true,
+    "height_preview_max_gap": 2.0,
+    "height_preview_max_jump": 0.1,
+    "height_preview_max_slope": 10.0,
+    "height_preview_min_points": 3,
+    "height_preview_max_spread": 0.08,
+    "ego_mask_config": "C:\\Users\\108pa\\AppData\\Local\\HeyClicky\\Clickys\\jobs\\tuning-ground-exports-7767d91409\\tmp\\synthetic_ego_config.json",
+    "seed": 42
+  }
+}

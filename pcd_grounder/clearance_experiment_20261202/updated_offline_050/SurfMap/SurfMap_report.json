@@ -1,0 +1,72 @@
+{
+  "input": "C:\\Users\\108pa\\Parth\\Projects\\CEAM\\ceam-seg-pipeline\\public\\gocart_extract\\allnew\\campus\\SurfMap.ply",
+  "points": 2511893,
+  "ground_points": 475862,
+  "drivable_points": 276163,
+  "local_models": 663,
+  "up_axis": "z",
+  "horizontal_axes": [
+    "x",
+    "y"
+  ],
+  "image": {
+    "width": 1128,
+    "height": 2048,
+    "horizontal_bounds": [
+      [
+        -24.352785110473633,
+        -263.9964294433594
+      ],
+      [
+        190.4853515625,
+        126.36955261230469
+      ]
+    ],
+    "units_per_pixel": 0.19070150564517052
+  },
+  "topdown_image": {
+    "width": 1260,
+    "height": 2048,
+    "horizontal_bounds": [
+      [
+        -68.24872589111328,
+        -315.45794677734375
+      ],
+      [
+        230.65267944335938,
+        170.32571411132812
+      ]
+    ],
+    "cell_size": 0.5,
+    "cosmetic_added_cells": 0
+  },
+  "cosmetic_preview_not_drivable": null,
+  "ego_filter": {
+    "enabled": false
+  },
+  "candidate_cells": 42841,
+  "obstacle_cells": 26207,
+  "height_jump_cells": 810,
+  "parameters": {
+    "input": "public\\gocart_extract\\allnew\\campus\\SurfMap.ply",
+    "output_dir": "pcd_grounder\\clearance_experiment_20261202\\updated_offline_050",
+    "up_axis": "z",
+    "ground_distance": 0.12,
+    "ground_max_slope": 20.0,
+    "cell_size": 1.0,
+    "tile_size": 8.0,
+    "drive_cell_size": 0.5,
+    "drive_max_slope": 10.0,
+    "drive_max_roughness": 0.08,
+    "drive_min_points": 3,
+    "drive_max_height_jump": 0.1,
+    "obstacle_clearance": 0.5,
+    "obstacle_min_height": 0.1,
+    "obstacle_max_height": 2.0,
+    "obstacle_min_points": 3,
+    "png_resolution": 2048,
+    "preview_fill_radius": 0,
+    "ego_mask_config": null,
+    "seed": 42
+  }
+}
