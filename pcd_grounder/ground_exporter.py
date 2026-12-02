@@ -36,6 +36,8 @@ def parser():
     p.add_argument('--png-resolution', type=int, default=2048, help='Pixels on the PNG longest side; aspect ratio is preserved')
     p.add_argument('--topdown-min-cluster', type=int, default=6, help='Minimum top-down cells per connected drivable region; smaller blobs are removed as outliers')
     p.add_argument('--topdown-close-cells', type=int, default=2, help='Top-down closing radius in cells; bridges nearby green regions and fills black stripes between them')
+    p.add_argument('--topdown-max-hole', type=int, default=0, help='Maximum enclosed hole area in top-down cells to fill; 0 fills every hole fully enclosed by drivable cells')
+    p.add_argument('--topdown-smooth-iterations', type=int, default=2, help='Boundary smoothing passes for the top-down PNG; 0 keeps blocky cell edges')
     p.add_argument('--preview-fill-radius', type=float, default=0, help='Optional gap closing radius in input units for a SEPARATE cosmetic preview only; never changes candidates')
     p.add_argument('--height-preview', action='store_true', help='Export a separate two-sided estimated-height visualization; inferred points are NOT drivable or collision geometry')
     p.add_argument('--height-preview-max-gap', type=float, default=2.0, help='Maximum missing-ground gap width for height-preview in input units')
@@ -56,8 +58,8 @@ def validate(a):
         raise ValueError('Require 0 <= drive-max-slope <= ground-max-slope < 89 degrees')
     if a.drive_max_height_jump < 0 or a.preview_fill_radius < 0 or a.preview_fill_radius > 20 * a.drive_cell_size:
         raise ValueError('Height jump and preview radius must be nonnegative; preview radius must be at most 20 cells')
-    if a.topdown_min_cluster < 1 or a.topdown_close_cells < 0:
-        raise ValueError('Require topdown-min-cluster >= 1 and topdown-close-cells >= 0')
+    if a.topdown_min_cluster < 1 or a.topdown_close_cells < 0 or a.topdown_max_hole < 0 or a.topdown_smooth_iterations < 0:
+        raise ValueError('Require topdown-min-cluster >= 1 and topdown-close-cells, topdown-max-hole, topdown-smooth-iterations >= 0')
     if a.height_preview and (not all(np.isfinite(x) for x in (a.height_preview_max_gap, a.height_preview_max_jump, a.height_preview_max_slope, a.height_preview_max_spread))
             or not 0 < a.height_preview_max_gap <= 20 * a.drive_cell_size
             or a.height_preview_max_jump <= 0 or a.height_preview_max_spread <= 0
@@ -287,7 +289,7 @@ def save_png(xy, resolution, path):
     return {'width': int(dims[0]), 'height': int(dims[1]), 'horizontal_bounds': [lo.tolist(), hi.tolist()], 'units_per_pixel': 1 / scale}
 
 
-def save_topdown_png(xyz, drive, cell, resolution, path, fill_radius=0, min_cluster=1, close_cells=0):
+def save_topdown_png(xyz, drive, cell, resolution, path, fill_radius=0, min_cluster=1, close_cells=0, max_hole=0, smooth_iterations=0):
     if not drive.any(): raise ValueError('No candidate drivable points; adjust thresholds before creating a top-down PNG')
     lo = xyz[:, :2].min(axis=0); hi = xyz[:, :2].max(axis=0); span = hi - lo
     longest = float(span.max())
@@ -316,16 +318,34 @@ def save_topdown_png(xyz, drive, cell, resolution, path, fill_radius=0, min_clus
     if n:
         sizes = np.bincount(lab.ravel()); sizes[0] = 0
         big = np.isin(lab, np.flatnonzero(sizes >= max(1, min_cluster)))
+    filled = 0
+    if max_hole > 0:
+        holes = ndimage.binary_fill_holes(big) & ~big
+        hlab, hn = ndimage.label(holes, structure=st3)
+        if hn:
+            hsizes = np.bincount(hlab.ravel()); hsizes[0] = 0
+            fill_mask = (hlab > 0) & (hsizes[hlab] <= max_hole)
+            filled = int(fill_mask.sum()); big |= fill_mask
+    else:
+        before = int(big.sum())
+        big = ndimage.binary_fill_holes(big)
+        filled = int(big.sum()) - before
+    # Round blocky stair-step corners: repeated Gaussian smoothing re-thresholding
+    # behaves like curvature flow on the region boundary.
+    for _ in range(max(0, smooth_iterations)):
+        f = ndimage.gaussian_filter(big.astype(np.float32), 1.2)
+        big = f > 0.5
     grid = big[pad:-pad, pad:-pad]
     edge = grid & ~ndimage.binary_erosion(grid, structure=st3)
-    im = np.zeros((dims_cells[1], dims_cells[0], 4), dtype=np.uint8)
-    im[grid] = (0, 255, 0, 255)
-    im[edge] = (0, 0, 0, 255)
-    scale = resolution / max(dims_cells)
-    dims = np.maximum(1, np.floor(dims_cells * scale).astype(int))
-    Image.fromarray(im[::-1], 'RGBA').resize((int(dims[0]), int(dims[1])), Image.Resampling.NEAREST).save(path)
-    return {'width': int(dims[0]), 'height': int(dims[1]), 'horizontal_bounds': [lo.tolist(), hi.tolist()], 'cell_size': cell,
-            'raw_cells': raw_cells, 'cleaned_cells': opened, 'green_cells': int(grid.sum()), 'edge_cells': int(edge.sum())}
+    fill_im = Image.fromarray((grid * 255).astype(np.uint8)[::-1], 'L').resize((int(np.floor(dims_cells[0] * resolution / max(dims_cells))), int(np.floor(dims_cells[1] * resolution / max(dims_cells)))), Image.Resampling.LANCZOS)
+    edge_im = Image.fromarray((edge * 255).astype(np.uint8)[::-1], 'L').resize(fill_im.size, Image.Resampling.LANCZOS)
+    fa = np.asarray(fill_im); ea = np.asarray(edge_im)
+    im = np.zeros((fa.shape[0], fa.shape[1], 4), dtype=np.uint8)
+    im[..., 1] = np.where(ea > fa, 0, 255)
+    im[..., 3] = np.maximum(fa, ea)
+    Image.fromarray(im, 'RGBA').save(path)
+    return {'width': int(im.shape[1]), 'height': int(im.shape[0]), 'horizontal_bounds': [lo.tolist(), hi.tolist()], 'cell_size': cell,
+            'raw_cells': raw_cells, 'cleaned_cells': opened, 'green_cells': int(grid.sum()), 'edge_cells': int(edge.sum()), 'hole_cells_filled': filled}
 
 
 def infer_preview_heights(xyz, ground, cell, max_gap, max_jump, max_slope, min_points, max_spread):
@@ -485,7 +505,7 @@ def main():
     dv = all_v[drive]
     PlyData([PlyElement.describe(dv, 'vertex')], text=False, byte_order=cloud.byte_order, comments=['Green=candidate drivable ground; geometric estimate only']).write(str(paths[1]))
     image = save_png(xyz[drive, :2], a.png_resolution, paths[2])
-    topdown = save_topdown_png(xyz, drive, a.drive_cell_size, a.png_resolution, paths[3], min_cluster=a.topdown_min_cluster, close_cells=a.topdown_close_cells)
+    topdown = save_topdown_png(xyz, drive, a.drive_cell_size, a.png_resolution, paths[3], min_cluster=a.topdown_min_cluster, close_cells=a.topdown_close_cells, max_hole=a.topdown_max_hole, smooth_iterations=a.topdown_smooth_iterations)
     cosmetic = (save_topdown_png(xyz, drive, a.drive_cell_size, a.png_resolution, cosmetic_path, a.preview_fill_radius)
                 if cosmetic_path is not None else None)
     height_preview = None
